@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Addin Type="Standard">
+  <ClassId>{B7E2A914-4C3D-4E5F-9A12-8F0D3E1A5C71}</ClassId>
+  <ClientId>{B7E2A914-4C3D-4E5F-9A12-8F0D3E1A5C71}</ClientId>
+  <DisplayName>AutoDXF Export Pro</DisplayName>
+  <Description>Add-in para Autodesk Inventor: detección de chapas, desarrollos y exportación masiva de DXF limpios.</Description>
+  <Assembly>AutoDXF.dll</Assembly>
+  <LoadOnStartUp>1</LoadOnStartUp>
+  <UserUnloadable>1</UserUnloadable>
+  <Hidden>0</Hidden>
+  <SupportedSoftwareVersionGreaterThan>25..</SupportedSoftwareVersionGreaterThan>
+  <DataVersion>1</DataVersion>
+  <UserInterfaceVersion>1</UserInterfaceVersion>
+</Addin>

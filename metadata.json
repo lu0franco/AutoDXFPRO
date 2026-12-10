@@ -1,0 +1,5 @@
+{
+  "name": "AutoDXF Export Pro",
+  "description": "Sheet metal assembly inspector, flat pattern manager, DXF exporter, layer cleaner, mirror processor, and Word report generator ported from AutoDXF.",
+  "requestFramePermissions": []
+}
