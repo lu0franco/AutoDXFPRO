@@ -4,6 +4,8 @@ Imports System.Collections.Generic
 Imports System.Globalization
 Imports System.IO
 Imports System.Linq
+Imports System.Reflection
+Imports System.Runtime.InteropServices
 Imports System.Text.RegularExpressions
 
 Public Enum IdwMissingAction
@@ -89,6 +91,10 @@ End Class
 Public Class IdwDrawingService
     Private Const USER_DEFINED_PROPSET_NAME As String = "Inventor User Defined Properties"
     Private ReadOnly _inventor As Inv.Application
+
+    <DllImport("user32.dll")>
+    Private Shared Function SetForegroundWindow(hWnd As IntPtr) As Boolean
+    End Function
 
     Public Sub New(inventor As Inv.Application)
         _inventor = inventor
@@ -287,34 +293,43 @@ Public Class IdwDrawingService
             End If
         End If
 
-        ' 2. Castear piezas faltantes marcadas en nuevas hojas "Plantilla Legal" (luego del análisis, sin alterar el flujo visual)
+        ' 2. Castear piezas faltantes marcadas en nuevas hojas "Plantilla Legal" (luego del análisis)
         If toInclude.Count > 0 Then
             Logger.Write($"[IDW Apply] Casteando {toInclude.Count} piezas en '{idwPath}'...")
             Dim prevScreenUpdating As Boolean = True
-            Try
-                prevScreenUpdating = _inventor.ScreenUpdating
-                _inventor.ScreenUpdating = False
-            Catch
-            End Try
-
             Dim wasAlreadyOpen As Boolean = False
             Dim oDrw As Inv.DrawingDocument = Nothing
             Dim flatGen As New FlatPatternGenerator(_inventor)
+            Dim lastCreatedSheetName As String = ""
 
             Try
-                oDrw = OpenDrawingDocumentSilent(idwPath, wasAlreadyOpen)
+                ' Abrir visible y activar para que _inventor.ActiveDocument sea este DrawingDocument
+                ' (requisito de AutoPartsListManager de RuleManager para detectar la vista y castear la Lista de Piezas)
+                oDrw = OpenDrawingDocumentVisible(idwPath, wasAlreadyOpen)
                 If oDrw Is Nothing Then
                     Throw New InvalidOperationException($"No se pudo abrir el plano para agregar hojas: {idwPath}")
                 End If
 
+                Try
+                    oDrw.Activate()
+                Catch
+                End Try
+
+                Try
+                    prevScreenUpdating = _inventor.ScreenUpdating
+                    _inventor.ScreenUpdating = False
+                Catch
+                End Try
+
                 Dim legalTemplate = ResolveLegalTemplateSpec(oDrw)
-                Dim corteDimStyle As Inv.DimensionStyle = TryGetPreferredDimensionStyle(oDrw.StylesManager)
+                Dim legalDimStyle As Inv.DimensionStyle = TryGetPreferredDimensionStyle(oDrw.StylesManager)
 
                 For Each item In toInclude
                     Try
                         SyncPartPropertiesForTitleBlock(flatGen, item.Part)
                         Dim newSheet As Inv.Sheet = CreateLegalSheet(oDrw, legalTemplate, item.Part)
-                        PopulateLegalPartSheet(oDrw, newSheet, item.Part, flatGen, corteDimStyle)
+                        lastCreatedSheetName = newSheet.Name
+                        PopulateLegalPartSheet(oDrw, newSheet, item.Part, flatGen, legalDimStyle)
                         applyResult.SheetsCreated += 1
                     Catch exPart As Exception
                         Logger.Write($"  [IDW Apply] Error casteando hoja para {item.Part.FileName}: {exPart.Message}")
@@ -323,23 +338,30 @@ Public Class IdwDrawingService
 
                 If applyResult.SheetsCreated > 0 Then
                     Try
-                        oDrw.Update()
+                        oDrw.Update2(True)
                     Catch
+                        Try
+                            oDrw.Update()
+                        Catch
+                        End Try
                     End Try
                     oDrw.Save()
                 End If
             Finally
-                If Not wasAlreadyOpen AndAlso oDrw IsNot Nothing Then
-                    Try
-                        oDrw.Close(True)
-                    Catch
-                    End Try
-                End If
                 Try
                     _inventor.ScreenUpdating = prevScreenUpdating
                 Catch
                 End Try
             End Try
+
+            If applyResult.SheetsCreated > 0 Then
+                BringDrawingToFront(idwPath, lastCreatedSheetName)
+            ElseIf Not wasAlreadyOpen AndAlso oDrw IsNot Nothing Then
+                Try
+                    oDrw.Close(True)
+                Catch
+                End Try
+            End If
         End If
 
         applyResult.SummaryMessage = $"Hojas creadas en .idw (Plantilla Legal): {applyResult.SheetsCreated} | Componentes desactivados en ensamblaje: {applyResult.ComponentsSuppressed}"
@@ -520,10 +542,19 @@ Public Class IdwDrawingService
         Dim doc As Inv.PartDocument = part.PartDocument
         Dim tg = _inventor.TransientGeometry
 
-        ' Calcular área útil dentro del marco y por encima del cajetín
+        Try
+            oDrw.Activate()
+        Catch
+        End Try
+        Try
+            hoja.Activate()
+        Catch
+        End Try
+
+        ' Calcular área útil dentro del marco y por encima del cajetín (+ espacio preliminar para Lista de Piezas)
         Dim leftX As Double = 1.8
         Dim rightX As Double = hoja.Width - 1.0
-        Dim bottomY As Double = 6.2
+        Dim bottomY As Double = 7.5
         Dim topY As Double = hoja.Height - 2.0
 
         Try
@@ -540,7 +571,7 @@ Public Class IdwDrawingService
         Try
             If hoja.TitleBlock IsNot Nothing Then
                 Dim tbBox = hoja.TitleBlock.RangeBox
-                bottomY = Math.Max(bottomY, tbBox.MaxPoint.Y + 0.8)
+                bottomY = Math.Max(bottomY, tbBox.MaxPoint.Y + 2.0)
             End If
         Catch
         End Try
@@ -559,34 +590,8 @@ Public Class IdwDrawingService
         Dim flatZoneH As Double = Math.Max(8.0, flatZoneTop - bottomY)
         Dim flatCenterY As Double = bottomY + flatZoneH / 2.0
 
-        ' 1. Insertar vista isométrica 3D plegada
-        Try
-            Dim optIso As Inv.NameValueMap = _inventor.TransientObjects.CreateNameValueMap()
-            optIso.Add("SheetMetalFoldedModel", True)
-            Dim isoView = hoja.DrawingViews.AddBaseView(
-                DirectCast(doc, Inv._Document),
-                tg.CreatePoint2d(centerX, isoCenterY),
-                0.2,
-                Inv.ViewOrientationTypeEnum.kIsoTopRightViewOrientation,
-                Inv.DrawingViewStyleEnum.kShadedDrawingViewStyle,
-                Nothing,
-                Nothing,
-                optIso
-            )
-            isoView.ShowLabel = False
-
-            If isoView.Width > 0.01 AndAlso isoView.Height > 0.01 Then
-                Dim maxIsoW = usableW * 0.65
-                Dim maxIsoH = isoZoneH * 0.85
-                Dim factor = Math.Min(maxIsoW / isoView.Width, maxIsoH / isoView.Height)
-                isoView.Scale = PickStandardScale(isoView.Scale * factor)
-                isoView.Position = tg.CreatePoint2d(centerX, isoCenterY)
-            End If
-        Catch exIso As Exception
-            Logger.Write($"  [IDW Legal] Advertencia vista 3D {part.FileName}: {exIso.Message}")
-        End Try
-
-        ' 2. Insertar vista de desarrollo (Flat Pattern)
+        ' 1. Insertar vista de desarrollo PRIMERO (DrawingViews.Item(1)) para que AutoPartsListManager
+        '    y la escala principal de hoja tomen directamente esta vista base de desarrollo
         Dim smDef = TryCast(doc.ComponentDefinition, Inv.SheetMetalComponentDefinition)
         Dim hasFlat As Boolean = (smDef IsNot Nothing AndAlso smDef.HasFlatPattern)
 
@@ -616,7 +621,62 @@ Public Class IdwDrawingService
         )
         flatView.ShowLabel = False
 
-        ' Verificar que no exceda los límites del área asignada tras generar la vista
+        ' 2. Insertar vista isométrica 3D plegada en la zona superior
+        Dim isoView As Inv.DrawingView = Nothing
+        Try
+            Dim optIso As Inv.NameValueMap = _inventor.TransientObjects.CreateNameValueMap()
+            optIso.Add("SheetMetalFoldedModel", True)
+            isoView = hoja.DrawingViews.AddBaseView(
+                DirectCast(doc, Inv._Document),
+                tg.CreatePoint2d(centerX, isoCenterY),
+                0.2,
+                Inv.ViewOrientationTypeEnum.kIsoTopRightViewOrientation,
+                Inv.DrawingViewStyleEnum.kShadedDrawingViewStyle,
+                Nothing,
+                Nothing,
+                optIso
+            )
+            isoView.ShowLabel = False
+
+            If isoView.Width > 0.01 AndAlso isoView.Height > 0.01 Then
+                Dim maxIsoW = usableW * 0.65
+                Dim maxIsoH = isoZoneH * 0.85
+                Dim factor = Math.Min(maxIsoW / isoView.Width, maxIsoH / isoView.Height)
+                isoView.Scale = PickStandardScale(isoView.Scale * factor)
+                isoView.Position = tg.CreatePoint2d(centerX, isoCenterY)
+            End If
+        Catch exIso As Exception
+            Logger.Write($"  [IDW Legal] Advertencia vista 3D {part.FileName}: {exIso.Message}")
+        End Try
+
+        Try
+            oDrw.Update2(True)
+        Catch
+            Try
+                oDrw.Update()
+            Catch
+            End Try
+        End Try
+
+        ' 3. Disparar el mecanismo de AutoPartsListManager (RuleManager) o fallback equivalente
+        '    para insertar la Lista de Piezas sobre el cajetín sin duplicar ni perder el estilo
+        EnsurePartsListForCastedSheet(oDrw, hoja, flatView)
+
+        ' 4. Reajustar la zona de la vista de desarrollo por encima de la Lista de Piezas insertada
+        If hoja.PartsLists.Count > 0 Then
+            Try
+                Dim plBox = hoja.PartsLists.Item(1).RangeBox
+                Dim plTopY = plBox.MaxPoint.Y
+                If plTopY + 1.0 > bottomY Then
+                    bottomY = plTopY + 1.0
+                    flatZoneH = Math.Max(6.0, flatZoneTop - bottomY)
+                    flatCenterY = bottomY + flatZoneH / 2.0
+                    maxFlatH = Math.Max(4.0, flatZoneH - 2.4)
+                End If
+            Catch
+            End Try
+        End If
+
         If (flatView.Width > maxFlatW OrElse flatView.Height > maxFlatH) AndAlso flatView.Width > 0.01 AndAlso flatView.Height > 0.01 Then
             Dim adjustFactor = Math.Min(maxFlatW / flatView.Width, maxFlatH / flatView.Height)
             flatView.Scale = PickStandardScale(flatView.Scale * adjustFactor)
@@ -624,15 +684,153 @@ Public Class IdwDrawingService
         flatView.Position = tg.CreatePoint2d(centerX, flatCenterY)
 
         Try
-            oDrw.Update()
+            oDrw.Update2(True)
+        Catch
+            Try
+                oDrw.Update()
+            Catch
+            End Try
+        End Try
+
+        ' 5. Agregar notas de plegado (ARRIBA 90° / ABAJO 90°) sobre líneas de pliegue
+        AddFlatPatternBendNotes(hoja, flatView)
+
+        ' 6. Agregar cotas generales exteriores (Largo, Ancho) + cotas parciales de pestañas con estilo Según norma ((ISO) DB)
+        AddLegalFlatPatternDimensions(hoja, flatView, dimStyle)
+    End Sub
+
+    Private Sub EnsurePartsListForCastedSheet(oDrw As Inv.DrawingDocument, hoja As Inv.Sheet, baseView As Inv.DrawingView)
+        If oDrw Is Nothing OrElse hoja Is Nothing Then Return
+        If hoja.PartsLists.Count > 0 Then Return
+
+        ' Asegurar que hoja esté activa para AutoPartsListManager.Ejecutar(hoja)
+        Try
+            oDrw.Activate()
+            hoja.Activate()
         Catch
         End Try
 
-        ' 3. Agregar notas de plegado (ARRIBA 90° / ABAJO 90°) sobre líneas de pliegue
-        AddFlatPatternBendNotes(hoja, flatView)
+        Dim invokedRuleManager As Boolean = False
+        Try
+            Dim aplType As Type = FindRuleManagerAutoPartsListType()
+            If aplType IsNot Nothing Then
+                Dim initMethod = aplType.GetMethod("Initialize", BindingFlags.Public Or BindingFlags.Static)
+                If initMethod IsNot Nothing Then
+                    initMethod.Invoke(Nothing, New Object() {_inventor})
+                End If
 
-        ' 4. Agregar cotas generales exteriores (Largo, Ancho) + cotas parciales de pestañas desde pliegues
-        AddLegalFlatPatternDimensions(hoja, flatView, dimStyle)
+                Dim mgr = Activator.CreateInstance(aplType, New Object() {_inventor})
+                Dim execMethod = aplType.GetMethod("Ejecutar", BindingFlags.Public Or BindingFlags.Instance)
+                If execMethod IsNot Nothing Then
+                    Dim resObj = execMethod.Invoke(mgr, New Object() {hoja, False})
+                    invokedRuleManager = True
+                    Logger.Write($"  [IDW Legal] AutoPartsListManager.Ejecutar(hoja='{hoja.Name}') -> {resObj}")
+                End If
+            End If
+        Catch exRef As Exception
+            Logger.Write($"  [IDW Legal] No se pudo invocar AutoPartsListManager de RuleManager por reflexión: {exRef.Message}")
+        End Try
+
+        ' Si RuleManager no está cargado en este AppDomain o no insertó la PartsList, aplicamos exactamente
+        ' el mismo criterio de inserción, estilo, alineación sobre cajetín y marca de AttributeSet de RuleManager.
+        If Not invokedRuleManager AndAlso hoja.PartsLists.Count = 0 AndAlso baseView IsNot Nothing Then
+            InsertAndAlignPartsListFallback(oDrw, hoja, baseView)
+        End If
+    End Sub
+
+    Private Shared Function FindRuleManagerAutoPartsListType() As Type
+        For Each asm In AppDomain.CurrentDomain.GetAssemblies()
+            Try
+                For Each candidateName In New String() {"RuleManagerV2.AutoPartsListManager", "RuleManager.AutoPartsListManager", "AutoPartsListManager"}
+                    Dim t = asm.GetType(candidateName, False, True)
+                    If t IsNot Nothing Then Return t
+                Next
+
+                Dim fullName = If(asm.FullName, "")
+                If fullName.IndexOf("RuleManager", StringComparison.OrdinalIgnoreCase) >= 0 Then
+                    Dim types As Type() = Nothing
+                    Try
+                        types = asm.GetTypes()
+                    Catch exRtl As ReflectionTypeLoadException
+                        types = exRtl.Types
+                    End Try
+                    If types IsNot Nothing Then
+                        For Each t In types
+                            If t IsNot Nothing AndAlso String.Equals(t.Name, "AutoPartsListManager", StringComparison.OrdinalIgnoreCase) Then
+                                Return t
+                            End If
+                        Next
+                    End If
+                End If
+            Catch
+            End Try
+        Next
+        Return Nothing
+    End Function
+
+    Private Sub InsertAndAlignPartsListFallback(drawDoc As Inv.DrawingDocument, sheet As Inv.Sheet, oView As Inv.DrawingView)
+        Try
+            If sheet.PartsLists.Count > 0 Then Return
+            If sheet.AttributeSets IsNot Nothing AndAlso sheet.AttributeSets.NameIsUsed("RuleManager_AutoPartsList") Then Return
+
+            Dim tg = _inventor.TransientGeometry
+            Dim oPoint As Inv.Point2d
+            If sheet.TitleBlock IsNot Nothing Then
+                oPoint = tg.CreatePoint2d(sheet.TitleBlock.RangeBox.MinPoint.X, sheet.TitleBlock.RangeBox.MaxPoint.Y)
+            ElseIf sheet.Border IsNot Nothing Then
+                oPoint = tg.CreatePoint2d(sheet.Border.RangeBox.MinPoint.X, sheet.Border.RangeBox.MinPoint.Y)
+            Else
+                oPoint = tg.CreatePoint2d(sheet.Width, sheet.Height)
+            End If
+
+            Dim oPartsList As Inv.PartsList = sheet.PartsLists.Add(oView, oPoint)
+            If oPartsList Is Nothing Then Return
+
+            ' Buscar estilo de Lista de Piezas para pieza (.ipt) igual que AutoPartsListManager
+            Dim styleApplied As Inv.PartsListStyle = Nothing
+            For Each s As Inv.PartsListStyle In drawDoc.StylesManager.PartsListStyles
+                Dim upper = If(s.Name, "").ToUpperInvariant()
+                If upper.Contains("COPIA DE PIEZAS") OrElse upper.Contains("PIEZAS") OrElse upper.Contains("PIEZA") OrElse upper = "LDM" Then
+                    styleApplied = s
+                    Exit For
+                End If
+            Next
+            If styleApplied IsNot Nothing Then
+                Try
+                    oPartsList.Style = styleApplied
+                Catch
+                End Try
+            End If
+
+            Try
+                drawDoc.Update2(True)
+            Catch
+            End Try
+
+            If sheet.TitleBlock IsNot Nothing Then
+                Dim tbLeftX As Double = sheet.TitleBlock.RangeBox.MinPoint.X
+                Dim tbTopY As Double = sheet.TitleBlock.RangeBox.MaxPoint.Y
+                Dim plLeftX As Double = oPartsList.RangeBox.MinPoint.X
+                Dim plBottomY As Double = oPartsList.RangeBox.MinPoint.Y
+                Dim deltaX As Double = tbLeftX - plLeftX
+                Dim deltaY As Double = tbTopY - plBottomY
+
+                If Math.Abs(deltaX) > 0.001 OrElse Math.Abs(deltaY) > 0.001 Then
+                    Dim currentPos = oPartsList.Position
+                    oPartsList.Position = tg.CreatePoint2d(currentPos.X + deltaX, currentPos.Y + deltaY)
+                End If
+            End If
+
+            Try
+                Dim attSet = sheet.AttributeSets.Add("RuleManager_AutoPartsList")
+                attSet.Add("Evaluated", Inv.ValueTypeEnum.kStringType, "True")
+            Catch
+            End Try
+
+            Logger.Write($"  [IDW Legal] Lista de piezas insertada (fallback) en hoja '{sheet.Name}'.")
+        Catch ex As Exception
+            Logger.Write($"  [IDW Legal] Error insertando PartsList fallback en '{sheet.Name}': {ex.Message}")
+        End Try
     End Sub
 
     Private Sub AddFlatPatternBendNotes(hoja As Inv.Sheet, flatView As Inv.DrawingView)
@@ -932,13 +1130,114 @@ Public Class IdwDrawingService
         Return 0.01
     End Function
 
+    Public Sub BringDrawingToFront(idwPath As String, Optional preferredSheetName As String = "")
+        Try
+            If String.IsNullOrWhiteSpace(idwPath) OrElse Not File.Exists(idwPath) Then Return
+
+            Dim targetFull As String = Path.GetFullPath(idwPath)
+            Dim targetDrw As Inv.DrawingDocument = Nothing
+
+            For Each doc As Inv.Document In _inventor.Documents
+                Try
+                    If doc.DocumentType = Inv.DocumentTypeEnum.kDrawingDocumentObject AndAlso
+                       Not String.IsNullOrWhiteSpace(doc.FullFileName) AndAlso
+                       String.Equals(Path.GetFullPath(doc.FullFileName), targetFull, StringComparison.OrdinalIgnoreCase) Then
+                        targetDrw = DirectCast(doc, Inv.DrawingDocument)
+                        Exit For
+                    End If
+                Catch
+                End Try
+            Next
+
+            If targetDrw Is Nothing Then
+                Dim opened = _inventor.Documents.Open(targetFull, True)
+                If opened IsNot Nothing AndAlso opened.DocumentType = Inv.DocumentTypeEnum.kDrawingDocumentObject Then
+                    targetDrw = DirectCast(opened, Inv.DrawingDocument)
+                End If
+            ElseIf targetDrw.Views.Count = 0 Then
+                Try
+                    targetDrw.Views.Add()
+                Catch
+                End Try
+            End If
+
+            If targetDrw IsNot Nothing Then
+                targetDrw.Activate()
+                If Not String.IsNullOrWhiteSpace(preferredSheetName) Then
+                    Try
+                        For Each s As Inv.Sheet In targetDrw.Sheets
+                            If String.Equals(s.Name, preferredSheetName, StringComparison.OrdinalIgnoreCase) Then
+                                s.Activate()
+                                Exit For
+                            End If
+                        Next
+                    Catch
+                    End Try
+                End If
+                Try
+                    _inventor.ActiveView.Fit()
+                Catch
+                End Try
+            End If
+
+            Try
+                SetForegroundWindow(New IntPtr(_inventor.MainFrameHWND))
+            Catch
+            End Try
+        Catch ex As Exception
+            Logger.Write($"[IDW] No se pudo traer el dibujo al frente: {ex.Message}")
+        End Try
+    End Sub
+
     Private Shared Function TryGetPreferredDimensionStyle(stylesMgr As Inv.DrawingStylesManager) As Inv.DimensionStyle
-        For Each nameCandidate In New String() {"COTAS DE CORTE", "Default (ISO)", "Por defecto (ISO)"}
+        If stylesMgr Is Nothing Then Return Nothing
+
+        ' 1. Buscar explícitamente "Según norma ((ISO) DB)" / "(ISO) DB"
+        Dim exactCandidates As String() = {
+            "Según norma ((ISO) DB)",
+            "Segun norma ((ISO) DB)",
+            "(ISO) DB"
+        }
+
+        For Each nameCandidate In exactCandidates
             Try
                 Return stylesMgr.DimensionStyles.Item(nameCandidate)
             Catch
             End Try
         Next
+
+        ' 2. Búsqueda tolerante a mayúsculas, tildes o espacios dentro de DimensionStyles
+        Try
+            For Each ds As Inv.DimensionStyle In stylesMgr.DimensionStyles
+                Dim n = If(ds.Name, "").Trim()
+                If n.IndexOf("CORTE", StringComparison.OrdinalIgnoreCase) >= 0 Then Continue For
+                If n.IndexOf("(ISO) DB", StringComparison.OrdinalIgnoreCase) >= 0 Then
+                    Return ds
+                End If
+            Next
+        Catch
+        End Try
+
+        ' 3. Estilo "Según norma" configurado en Object Defaults de la norma activa (si no es CORTE)
+        Try
+            Dim activeStd = stylesMgr.ActiveStandardStyle
+            If activeStd IsNot Nothing AndAlso activeStd.ActiveObjectDefaults IsNot Nothing Then
+                Dim stdDim = activeStd.ActiveObjectDefaults.LinearDimensionStyle
+                If stdDim IsNot Nothing AndAlso If(stdDim.Name, "").IndexOf("CORTE", StringComparison.OrdinalIgnoreCase) < 0 Then
+                    Return stdDim
+                End If
+            End If
+        Catch
+        End Try
+
+        ' 4. Fallback a estilos ISO por defecto
+        For Each fallbackName In New String() {"Por defecto (ISO)", "Default (ISO)"}
+            Try
+                Return stylesMgr.DimensionStyles.Item(fallbackName)
+            Catch
+            End Try
+        Next
+
         Return Nothing
     End Function
 
@@ -977,6 +1276,35 @@ Public Class IdwDrawingService
         Next
 
         Dim opened = _inventor.Documents.Open(targetFull, False)
+        If opened IsNot Nothing AndAlso opened.DocumentType = Inv.DocumentTypeEnum.kDrawingDocumentObject Then
+            Return DirectCast(opened, Inv.DrawingDocument)
+        End If
+        Return Nothing
+    End Function
+
+    Private Function OpenDrawingDocumentVisible(filePath As String, ByRef wasAlreadyOpen As Boolean) As Inv.DrawingDocument
+        wasAlreadyOpen = False
+        Dim targetFull As String = Path.GetFullPath(filePath)
+        For Each doc As Inv.Document In _inventor.Documents
+            Try
+                If doc.DocumentType = Inv.DocumentTypeEnum.kDrawingDocumentObject AndAlso
+                   Not String.IsNullOrWhiteSpace(doc.FullFileName) AndAlso
+                   String.Equals(Path.GetFullPath(doc.FullFileName), targetFull, StringComparison.OrdinalIgnoreCase) Then
+                    wasAlreadyOpen = True
+                    Dim existingDrw = DirectCast(doc, Inv.DrawingDocument)
+                    If existingDrw.Views.Count = 0 Then
+                        Try
+                            existingDrw.Views.Add()
+                        Catch
+                        End Try
+                    End If
+                    Return existingDrw
+                End If
+            Catch
+            End Try
+        Next
+
+        Dim opened = _inventor.Documents.Open(targetFull, True)
         If opened IsNot Nothing AndAlso opened.DocumentType = Inv.DocumentTypeEnum.kDrawingDocumentObject Then
             Return DirectCast(opened, Inv.DrawingDocument)
         End If

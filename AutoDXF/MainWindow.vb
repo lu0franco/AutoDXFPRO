@@ -515,6 +515,10 @@ Public Class MainWindow
 
                         lblStatus.Text = applyResult.SummaryMessage
                         MessageBox.Show(applyResult.SummaryMessage, "Acciones aplicadas", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+                        If applyResult.SheetsCreated > 0 Then
+                            _service.BringDrawingToFront(idwPath)
+                        End If
                     End If
                 End Using
             Catch exApply As Exception

@@ -121,4 +121,9 @@ Public Class InventorService
         Dim idwSvc As New IdwDrawingService(_inventor)
         Return idwSvc.ApplyIdwComparisonActions(idwPath, asmDoc, items)
     End Function
+
+    Public Sub BringDrawingToFront(idwPath As String)
+        Dim idwSvc As New IdwDrawingService(_inventor)
+        idwSvc.BringDrawingToFront(idwPath)
+    End Sub
 End Class
